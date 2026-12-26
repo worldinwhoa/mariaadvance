@@ -1,0 +1,11 @@
+ARM6502 V0.3.8 by Fredrik Ahlstrom (FluBBa), public domain (see LICENSE.md),
+from https://github.com/FluBBaOfWard/ARM6502 at commit 59c9610dd48c.
+
+This copy was taken from VCSAdvance (the Atari 2600 emulator), so it also holds the changes listed in
+CHANGES-FOR-2600.txt; those inside "CPU_2600" are off here.
+
+Changed for the Atari 7800, only when CPU_7800 is defined (M6502mac.h):
+ - zero page reads and writes below $40 go to the TIA and MARIA registers (marZp* in source/glue.s)
+ - LSR zp takes the general path, so it reaches those registers too
+ - a short backward branch that is taken is checked for a loop that only waits or counts (spinCheck in
+   source/glue.s)

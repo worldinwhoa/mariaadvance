@@ -1,0 +1,15 @@
+# only the project itself; never games, builds or local files
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/build.py
+!/pack.py
+!/source/
+!/arm6502/
+!/tools/
+__pycache__/
+*.a78
+*.bin
+*.gba
+*.sav

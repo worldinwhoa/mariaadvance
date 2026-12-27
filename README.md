@@ -2,7 +2,7 @@
 
 An Atari 7800 emulator for the Game Boy Advance, with sound and a game list. It is named after MARIA, the 7800's graphics chip.
 
-It has so far only been run in a GBA emulator (mGBA), **not on a real GBA**.
+It runs on a real GBA as well as in an emulator (mGBA).
 
 **No games are included.** Use your own cartridge dumps.
 
@@ -37,7 +37,7 @@ It has so far only been run in a GBA emulator (mGBA), **not on a real GBA**.
 
 ## Speed
 
-Measured in mGBA with sound on, at the start of each game:
+Measured in mGBA, not on a real GBA, with sound on, at the start of each game:
 
 | Speed | Games |
 |---|---|
@@ -49,7 +49,6 @@ Measured in mGBA with sound on, at the start of each game:
 
 ## What does not work yet
 
-- Not tried on a real GBA
 - Banked RAM, Souper, banksets and halt-RAM cartridges, and the YM2151 sound chip
 - A second player and the light gun: only one joystick is emulated
 - POKEY sample playback and filters; its buzzier sounds come out smoother than on real hardware

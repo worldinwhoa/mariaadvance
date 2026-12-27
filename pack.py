@@ -9,7 +9,8 @@ Games need the usual 128-byte .a78 header. Hold L + R in a game to get back to t
 import os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-UNSUPPORTED = 0x0020 | 0x0100 | 0x0200 | 0x0800 | 0x1000 | 0x2000 | 0x4000
+UNSUPPORTED = 0x0020 | 0x0800 | 0x1000 | 0x2000 | 0x4000
+WRONG = {0x0502: 0x0006, 0x0300: 0x0200}    # cartridge types some old files have in their header, and what is meant
 ROOM = 32 * 1024 * 1024                     # the most a GBA cartridge holds
 
 
@@ -19,7 +20,12 @@ def read(path):
         rom = f.read()
     if len(rom) < 128 or rom[1:10] != b"ATARI7800":
         return None, "not an .a78 file with a header"
-    if int.from_bytes(rom[53:55], "big") & UNSUPPORTED:
+    kind = int.from_bytes(rom[53:55], "big")
+    if kind in WRONG:
+        rom = rom[:53] + WRONG[kind].to_bytes(2, "big") + rom[55:]
+        if kind == 0x0502:                      # Impossible Mission: says European, but draws 243 lines
+            rom = rom[:57] + bytes([rom[57] & 0xFE]) + rom[58:]
+    elif kind & UNSUPPORTED:
         return None, "this cartridge type is not supported yet"
     return rom, None
 

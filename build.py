@@ -24,28 +24,37 @@ def ntsc(c):
     return colorsys.hsv_to_rgb((0.12 - (hue - 1) / 15.5) % 1.0, 0.75 - 0.4 * y, 0.25 + 0.75 * y)
 
 
+def pal(c):
+    """European consoles number the hues differently: one further on"""
+    hue = c >> 4
+    return ntsc((0 if not hue else 14 if hue == 1 else hue - 1) << 4 | c & 15)
+
+
 def main():
     test = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] == "--test" else 0
     out = "build/test" if test else "build/player"
     objdir = "build/obj-test/" if test else "build/obj/"
     os.makedirs(os.path.join(HERE, objdir), exist_ok=True)
-    cols = []
-    for c in range(256):
-        r, g, b = (int(v * 31.99) for v in ntsc(c))
-        cols.append("0x%04X" % (r | g << 5 | b << 10))
     with open(os.path.join(HERE, "build", "palette.h"), "w") as f:
-        f.write("static const u16 ntscColor[256] = {%s};\n" % ",".join(cols))
+        for name, color in (("ntscColor", ntsc), ("palColor", pal)):
+            rgb = [[int(v * 31.99) for v in color(c)] for c in range(256)]
+            f.write("static const u16 %s[256] = {%s};\n" % (name, ",".join("0x%04X" % (r | g << 5 | b << 10) for r, g, b in rgb)))
     defs = ["-DGBA", "-DCPU_7800", "-Iarm6502", "-Isource", "-Ibuild", "-I" + os.path.join(DKP, "libgba", "include")]
     if test:
         defs += ["-DTEST=%d" % test, "-DPACETEST"]
+        if os.environ.get("SAMPLE"):
+            defs += ["-DSAMPLE", "-g"]
+        if os.environ.get("PROFILE"):
+            defs.append("-DPROFILE")
         if os.environ.get("MENUTEST"):
             defs.append("-DMENUTEST=" + os.environ["MENUTEST"])
     parts = [("source/main.c", "main.o", ["-mthumb", "-O2", "-mlong-calls"]),
              ("source/sound.c", "sound.o", ["-mthumb", "-O2", "-mlong-calls", "-fno-tree-loop-distribute-patterns",
                                              "-fno-jump-tables"]),
              ("source/pokey.c", "pokey.o", ["-mthumb", "-O2", "-mlong-calls"]),
+             ("source/sharp.c", "sharp.o", ["-mthumb", "-O2", "-mlong-calls"]),
              ("source/menu.c", "menu.o", ["-mthumb", "-O2", "-mlong-calls"]),
-             ("source/maria.iwram.c", "maria.iwram.o", ["-marm", "-O3", "-fomit-frame-pointer", "-mlong-calls",
+             ("source/maria.iwram.c", "maria.iwram.o", ["-marm", "-O2", "-fomit-frame-pointer", "-mlong-calls",
                                                         "-fno-tree-loop-distribute-patterns"]),
              ("source/glue.s", "glue.o", ASM),
              ("arm6502/M6502.s", "M6502.o", ASM)]

@@ -323,10 +323,18 @@ static void audCheck(const u8 *a, u32 n) {
 // Hold the last level for HOLD samples after the end, in case the next frame comes late: if the sound runs
 // dry, this is what the gap plays (soundFrame then moves on), not old samples from a lap ago.
 #define HOLD 512
+static void fill(u32 at, u32 n, u32 level) {          // n samples of the ring, by DMA (at and n even)
+	static vu16 v EW;
+	v = level | level << 8;
+	REG32(0x040000D4) = (u32)&v;
+	REG32(0x040000D8) = (u32)ring + at;
+	REG32(0x040000DC) = 0x81000000 | n >> 1;        // 16 bits, fixed source, now
+}
 static void holdTail(void) {
-	u16 *rh = (u16 *)ring;
-	u32 last = ((u8 *)ring)[(W - 1) % RING], v = last | last << 8;
-	for (u32 k = 0, r = W % RING; k < HOLD; k += 2, r = (r + 2) % RING) { rh[r >> 1] = v; if (r < MIRROR) rh[(RING + r) >> 1] = v; }
+	u32 last = ((u8 *)ring)[(W - 1) % RING], r = W % RING, n = RING - r < HOLD ? RING - r : HOLD;
+	fill(r, n, last);
+	if (r < MIRROR) fill(RING + r, MIRROR - r, last);
+	if (n < HOLD) { fill(0, HOLD - n, last); fill(RING, HOLD - n < MIRROR ? HOLD - n : MIRROR, last); }
 }
 
 // the frame that just ended: lines * 2 samples from the writes vcs.c recorded

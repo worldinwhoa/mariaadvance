@@ -47,11 +47,11 @@ def model(path, frames):
         pic = ref.frame(stats, f == frames - 1)
     out = [bytes(160)] * 160
     for y, r in row_map().items():
-        out[r] = bytes(pic[y])
+        out[r] = bytes(pic[y + (25 if M.lines == 313 else 0)])
     for reg, v in M.tia[seen:]:
         h = ((h ^ (reg << 8 | v)) * 16777619) & 0xFFFFFFFF
     after.append(h & 0xFFFF)
-    return out, len(M.tia), h, after
+    return out, len(M.tia), h, after, M.lines
 
 
 def emulator(work, gba):
@@ -80,7 +80,7 @@ def emulator(work, gba):
 
 def one(job):
     path, frames = job
-    name = re.sub(r'[^A-Za-z0-9]+', '-', os.path.basename(path).split(' (')[0]).strip('-')
+    name = re.sub(r'[^A-Za-z0-9]+', '-', os.path.basename(path).split(' (')[0]).strip('-') + ('-PAL' if 'PAL' in path else '')
     try:
         work = os.path.join(HERE, 'build', 'run', name)
         os.makedirs(work, exist_ok=True)
@@ -92,7 +92,7 @@ def one(job):
         _, avg, worst, h0, h1, h2, h3, n = struct.unpack_from('<8I', data, 0)
         codes, pals = data[0x100:0x100 + 25600], data[0x6500:0x6500 + 5120]
         gbapic = [bytes(pals[r * 32 + (codes[r * 160 + x] & 31)] for x in range(160)) for r in range(160)]
-        pcpic, pn, ph, after = model(path, frames)
+        pcpic, pn, ph, after, lines = model(path, frames)
         got = struct.unpack_from('<%dH' % min(frames, 896), data, 0x7900)
         first = next((f for f, (a, b) in enumerate(zip(got, after)) if a != b), None)
         an, ah, loud, dry, ext, exts = struct.unpack_from('<6I', data, 72)
@@ -104,11 +104,11 @@ def one(job):
               [[*pcpic, *[bytes(160)] * 82], [*gbapic, *[bytes(160)] * 82]])
         cpu, zones, rows = (100 * (v << 4) // (n + 1) // 280896 for v in struct.unpack_from('<3I', data, 32))
         vbs, drawn = struct.unpack_from('<2I', data, 64)
-        pw, ph2 = struct.unpack_from('<2I', data, 96)
+        pw, ph2, hits, miss = struct.unpack_from('<4I', data, 96)
         if pw:
             snd += 'extra chip: %d writes, heard in %d of %d frames | ' % (pw, ph2, frames)
-        return name, 'SPEED %3d%% at %2d pictures a second | ' % (100 * n // max(vbs, 1), 60 * drawn // max(vbs, 1)) + snd + 'same %5.1f%% | frame %3d%% avg %3d%% worst | 6502 %3d%% zones %3d%% rows %3d%% | full speed %d/%d' % (
-            100 * same / 25600, 100 * avg // 280896, 100 * worst // 280896, cpu, zones, rows, h0, n)
+        return name, 'SPEED %3d%% at %2d pictures a second | ' % ((100 * n * (6 if lines == 313 else 5) // 5) // max(vbs, 1), 60 * drawn // max(vbs, 1)) + snd + 'same %5.1f%% | frame %3d%% avg %3d%% worst | 6502 %3d%% zones %3d%% rows %3d%% | kept rows %d%% | full speed %d/%d' % (
+            100 * same / 25600, 100 * avg // 280896, 100 * worst // 280896, cpu, zones, rows, 100 * hits // max(1, hits + miss), h0, n)
     except BaseException as e:
         import traceback
         return name, 'FAILED: ' + (str(e) or traceback.format_exc()[-500:])

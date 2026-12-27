@@ -20,16 +20,28 @@ class Machine:
         data = open(path, 'rb').read()
         hdr, rom = data[:128], data[128:]
         fl = int.from_bytes(hdr[53:55], 'big')
+        fl = {0x0502: 0x0006, 0x0300: 0x0200}.get(fl, fl)      # odd old headers, as in pack.py
+        self.lines = 313 if hdr[57] & 1 and hdr[53:55] != b'\x05\x02' else 263
         self.flags = [n for i, n in enumerate(FLAG_NAMES) if fl >> i & 1]
-        bad = {'activision', 'absolute', 'bankedram', 'souper', 'banksets', 'haltram', 'ym2151'} & set(self.flags)
+        bad = {'bankedram', 'souper', 'banksets', 'haltram', 'ym2151'} & set(self.flags)
         if bad:
             raise SystemExit('unsupported cartridge: ' + ','.join(sorted(bad)))
         self.rom = rom
         self.mem = bytearray(0x10000)          # RAM and MARIA registers; the cartridge is read from self.map
         self.map = [None] * 16                 # 4K pages of cartridge space: offset into rom, or None
-        self.sgram = 'sgram' in self.flags
-        self.super = 'supergame' in self.flags or len(rom) > 0xC000
-        if self.super:
+        self.sgram = 'sgram' in self.flags or 'mirrorram' in self.flags
+        self.wmode = 0                         # MARIA's write mode stays as the last 5-byte header set it
+        self.act = 'activision' in self.flags and len(rom) == 0x20000
+        self.abso = 'absolute' in self.flags and len(rom) == 0x10000
+        self.super = not self.act and not self.abso and ('supergame' in self.flags or len(rom) > 0xC000)
+        if self.act:                           # 8K pieces 13, 12, 15 fixed, a 16K bank at $A000, piece 14 fixed
+            for page, piece in ((0x4, 13), (0x6, 12), (0x8, 15), (0xE, 14)):
+                self.place(page, 2, piece * 0x2000)
+            self.place(0xA, 4, 0)
+        elif self.abso:
+            self.place(0x4, 4, 0)
+            self.place(0x8, 8, 0x8000)
+        elif self.super:
             self.first = 1 if 'rom4000' in self.flags else 0
             self.banks = len(rom) // 0x4000 - self.first
             self.place(0xC, 4, (self.first + self.banks - 1) * 0x4000)
@@ -76,14 +88,14 @@ class Machine:
         if a < 0x200 and low < 0x40:
             r = low & 0x3F
             if r == 0x28:
-                return 0x80 if not 16 <= self.line < 258 else 0
+                return 0x80 if not 16 <= self.line < self.lines - 5 else 0
             if r >= 0x20:
                 return self.mem[r]
             r &= 0x0F
             if r in (0x08, 0x09):                      # two-button fire: active high
-                return 0x80 if self.buttons else 0
+                return 0x80 if self.buttons & 1 else 0
             if r >= 0x0C:                              # one-button fire: active low
-                return 0 if self.buttons and r == 0x0C else 0x80
+                return 0 if self.buttons & 1 and r == 0x0C else 0x80
             return 0
         if 0x280 <= a < 0x300:
             r = a & 7
@@ -96,19 +108,25 @@ class Machine:
                 left = v - (self.clock - at) // div
                 return left & 0xFF
             return 0
+        if 0x400 <= a < 0x480:                         # nothing there
+            return 0
         return self.mem[self.ramaddr(a)]
 
     def wr(self, a, v, c=0):
         a &= 0xFFFF
         if a >= 0x4000:
-            if self.super and 0x8000 <= a < 0xC000:
+            if self.act and a >= 0xE000:
+                self.place(0xA, 4, (a & 7) * 0x4000)
+            elif self.abso and a == 0x8000 and v in (1, 2):
+                self.place(0x4, 4, (v - 1) * 0x4000)
+            elif self.super and 0x8000 <= a < 0xC000:
                 self.place(0x8, 4, (self.first + v % self.banks) * 0x4000)
             elif self.sgram and a < 0x8000:
                 self.mem[a] = v
                 self.wrote += 1
             return
         self.wrote += 1
-        if a < 0x1800 and not a & 0x200 and 0x15 <= a & 0xFF <= 0x1A:
+        if a < 0x1800 and not a & 0x600 and 0x15 <= a & 0xFF <= 0x1A:
             self.tia.append(((a & 0xFF) - 0x15, v & 0xFF))
         low = a & 0xFF
         if a < 0x200 and low < 0x40:
@@ -145,10 +163,11 @@ def walk_dl(addr):
             break
         if b1 & 0x1F:
             lo, pw, hi, x = (M.rd(addr + i) for i in range(4))
-            ind, wm, n = 0, None, 4
+            ind, wm, n = 0, M.wmode, 4
         else:
             lo, mode, hi, pw, x = (M.rd(addr + i) for i in range(5))
             ind, wm, n = mode >> 5 & 1, mode >> 7, 5
+            M.wmode = wm
         out.append((lo, hi, pw >> 5, 32 - (pw & 0x1F), x, ind, wm, n))
         addr += n
     return out
@@ -182,10 +201,22 @@ def pieces(px):
     return n
 
 
+def sharp(byte, pal, wm, ctrl):
+    """the 320 wide modes: the pixels of one byte as (palette, colour)"""
+    bit = [byte >> (7 - i) & 1 for i in range(8)]
+    if ctrl & 1:
+        if not wm:                                                               # 320A
+            return [(pal, 2 * b) for b in bit]
+        return [(pal & 4 | (byte >> 2 if i < 2 else byte) & 3, 2 * bit[i]) for i in range(4)]     # 320C
+    if wm:                                                                       # 320B
+        return [(pal & 4, 2 * bit[i] + bit[i + 4]) for i in range(4)]
+    return [(pal & 4, 2 * bit[i] + (pal >> (0 if i & 1 else 1) & 1)) for i in range(8)]           # 320D
+
+
 def frame(stats, shot):
-    """runs one NTSC frame; returns a 160 x 242 picture of colour bytes when shot"""
+    """runs one frame; returns a 160 x 242 (European: 292) picture of colour bytes when shot"""
     mem = M.mem
-    pic = [bytearray(160) for _ in range(242)] if shot else None
+    pic = [bytearray(160) for _ in range(M.lines - 21)] if shot else None
     zone = None                       # [dli/holey/offset byte, dl address, offset counter, objects]
     dll = 0
     run = cpu.OPS
@@ -196,16 +227,18 @@ def frame(stats, shot):
     sigs = {}
     palette_before = None
     spins = {}
-    for line in range(263):
+    last_line = M.lines - 5
+    for line in range(M.lines):
         M.line = line
-        if pic and 16 <= line < 258:
+        wide = [(0, 0)] * 320 if pic and mem[0x3C] & 2 and 16 <= line < last_line else None
+        if pic and 16 <= line < last_line:
             pic[line - 16][:] = bytes([mem[0x20]]) * 160
         dma = 0
         dma_on = mem[0x3C] & 0x60 == 0x40
         if line == 16:
             zone = None
             dll = mem[0x2C] << 8 | mem[0x30]
-        if 16 <= line < 258 and dma_on and (line == 16 or zone is not None):
+        if 16 <= line < last_line and dma_on and (line == 16 or zone is not None):
             if zone is None or zone[2] < 0:
                 b0 = M.rd(dll)
                 zone = [b0, M.rd(dll + 1) << 8 | M.rd(dll + 2), b0 & 0x0F, None]
@@ -241,7 +274,7 @@ def frame(stats, shot):
                 nbytes = width * (cw if ind else 1)
                 dma += nbytes * 3 + (width * 3 if ind else 0)
                 px = nbytes * 4
-                visible = x < 160 or x + px > 256
+                visible = x < 160 or x + px // (2 if wm else 1) > 256
                 if visible:
                     linepx += (px + 7) // 8 * 8
                 if first:
@@ -279,18 +312,33 @@ def frame(stats, shot):
                             a = (((hi + off) << 8 | lo) + i) & 0xFFFF
                             colors.append(0 if holed(a, holey) else M.rd(a))
                     xx = x
+                    solid = ctrl & 4                         # see-through pixels wipe what is under them
+                    if wide:
+                        xx = x * 2
+                        for byte in colors:
+                            for p, c in sharp(byte, pal, wm, ctrl):
+                                if (c or solid) and xx % 512 < 320:
+                                    wide[xx % 512] = (p, c)
+                                xx += 1
+                        colors = []
                     for byte in colors:
                         if wm:                               # 160B: two pixels, three colour bits each
                             for c, p in ((byte >> 6, byte >> 2 & 3), (byte >> 4 & 3, byte & 3)):
-                                if c and xx & 0xFF < 160:
-                                    row[xx & 0xFF] = mem[0x20 + ((pal & 4) | p) * 4 + c]
+                                if (c or solid) and xx & 0xFF < 160:
+                                    row[xx & 0xFF] = mem[0x20 + ((pal & 4) | p) * 4 + c] if c else mem[0x20]
                                 xx += 1
                         else:
                             for s in (6, 4, 2, 0):
                                 c = byte >> s & 3
-                                if c and xx & 0xFF < 160:
-                                    row[xx & 0xFF] = mem[0x20 + pal * 4 + c]
+                                if (c or solid) and xx & 0xFF < 160:
+                                    row[xx & 0xFF] = mem[0x20 + pal * 4 + c] if c else mem[0x20]
                                 xx += 1
+            if wide:                                         # as the GBA shows it: 240 places, here the middle 160
+                small = []
+                for i in range(0, 320, 4):
+                    q = wide[i:i + 4]
+                    small += [q[0], q[1] if q[1][1] else q[2], q[3]]
+                pic[y][:] = bytes(mem[0x20 + p * 4 + c] if c else mem[0x20] for p, c in small[40:200])
             fs['maxlinepx'] = max(fs['maxlinepx'], linepx)
             stats.readmode[ctrl & 3] = stats.readmode.get(ctrl & 3, 0) + 1
             zone[2] -= 1
@@ -357,7 +405,7 @@ def rgb(c):
 
 
 def png(path, shots):
-    w, h = 160 * len(shots) + 4 * (len(shots) - 1), 242
+    w, h = 160 * len(shots) + 4 * (len(shots) - 1), len(shots[0])
     pal = [bytes(rgb(c)) for c in range(256)]
     raw = b''.join(b'\0' + bytes(12).join(b''.join(pal[c] for c in s[y]) for s in shots) for y in range(h))
 

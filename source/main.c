@@ -14,8 +14,10 @@ int cartBankNo, cartSgram;
 static u8 swcha = 0xFF, swchb = 0x3F;
 static const u8 *rom;
 static u32 romSize;
-static int isSuper, firstBank, banks;
+static enum { PLAIN, SUPER, ACTIVISION, ABSOLUTE } board;
+static int firstBank, banks;
 static u8 sgram[0x4000] EW;
+static u8 fastRom[0xC000] EW;                                 // the part of the game that is always there, where it reads faster
 u8 riotRam[0x80] EW;                                          // $480-$4FF
 static u32 timerV, timerAt, timerDiv = 1024;
 static volatile u32 vbCount;
@@ -28,14 +30,16 @@ extern u32 sndW, ptOn, ptExt, ptExtS, ptUnder;
 
 extern void rdLow(void), wrLow(void), rdRam(void), wrRam(void), rdCart(void), wrSgram(void), wrCart(void), rdPokey(void), wrPokey(void);
 
-static u32 nowClock(u32 cycles) { return lineClock - ((s32)cycles >> 8); }
+u8 spinIo;
+#define nowClock clockNow
 
-u32 riotRead(u32 a, u32 cycles)
+#define FAST __attribute__((target("arm"), noinline, section(".iwram"), long_call))
+FAST u32 riotRead(u32 a, u32 cycles)
 {
     switch (a & 7) {
     case 0: return swcha;
     case 2: return swchb;
-    case 4: return (timerV - (nowClock(cycles) - timerAt) / timerDiv) & 0xFF;
+    case 4: spinIo = 1; return (timerV - (nowClock(cycles) - timerAt) / timerDiv) & 0xFF;
     }
     return 0;
 }
@@ -46,8 +50,29 @@ void riotWrite(u32 a, u32 v, u32 cycles)
     if ((a & 0x14) == 0x14) { timerV = v; timerAt = nowClock(cycles); timerDiv = div[a & 3]; }
 }
 
+// a loop from here to a branch back to here: does it write nothing, call nothing and only go round itself?
+u32 onlyReads(const u8 *p)
+{
+    static const u8 size[256] = {                             // how long the harmless instructions are
+        [0xA9] = 2, [0xA2] = 2, [0xA0] = 2, [0xA5] = 2, [0xA6] = 2, [0xA4] = 2, [0xB5] = 2, [0xB4] = 2, [0xAD] = 3, [0xAE] = 3,
+        [0xAC] = 3, [0xBD] = 3, [0xB9] = 3, [0xBE] = 3, [0xBC] = 3, [0xB1] = 2, [0xA1] = 2, [0xC9] = 2, [0xE0] = 2, [0xC0] = 2,
+        [0xC5] = 2, [0xE4] = 2, [0xC4] = 2, [0xCD] = 3, [0xEC] = 3, [0xCC] = 3, [0xDD] = 3, [0xD9] = 3, [0xD5] = 2, [0x24] = 2,
+        [0x2C] = 3, [0x29] = 2, [0x25] = 2, [0x2D] = 3, [0x09] = 2, [0x05] = 2, [0x0D] = 3, [0x49] = 2, [0x45] = 2, [0x4D] = 3,
+        [0xEA] = 1, [0x18] = 1, [0x38] = 1,
+        [0x10] = 2, [0x30] = 2, [0x50] = 2, [0x70] = 2, [0x90] = 2, [0xB0] = 2, [0xD0] = 2, [0xF0] = 2 };
+    int loads = *p == 0xA5 || *p == 0xAD || *p == 0xA9;       // starts with a fresh A: sums in it repeat too
+    for (const u8 *q = p; q < p + 24; ) {
+        u32 op = *q, n = size[op];
+        if (!n && loads) n = (op == 0xE5 || op == 0x65 || op == 0xE9 || op == 0x69) ? 2 : (op == 0xED || op == 0x6D) ? 3 : 0;
+        if (!n) return 0;
+        q += n;
+        if ((op & 0x1F) == 0x10 && q + (s8)q[-1] == p) return 1;
+    }
+    return 0;
+}
+
 // a sound register write: kept with its place in the frame (four audio steps a line) for soundFrame
-void tiaWrite(u32 reg, u32 v, u32 cycles)
+FAST void tiaWrite(u32 reg, u32 v, u32 cycles)
 {
     s32 at = nowClock(cycles) - frameStart;
     u32 step = at > 0 ? (u32)at * 578 >> 14 : 0;
@@ -66,7 +91,13 @@ static void place(int page, int count, const u8 *host)
 
 void cartWrite(u32 a, u32 v)
 {
-    if (isSuper && a >= 0x8000 && a < 0xC000) {
+    if (board == ACTIVISION && a >= 0xE000) {                    // the address says which bank
+        cartBankNo = a & 7;
+        place(5, 2, rom + cartBankNo * 0x4000);
+    } else if (board == ABSOLUTE && a == 0x8000 && (v == 1 || v == 2)) {
+        cartBankNo = v - 1;
+        place(2, 2, rom + cartBankNo * 0x4000);
+    } else if (board == SUPER && a >= 0x8000 && a < 0xC000) {
         cartBankNo = v % banks;
         place(4, 2, rom + (firstBank + cartBankNo) * 0x4000);
     }
@@ -83,30 +114,42 @@ static void showError(u16 color)
 static int cartInit(const u8 *file, u32 fileSize)
 {
     u32 flags = (file[53] << 8) | file[54];
-    // banked RAM, activision, absolute, ym2151, souper, banksets, halt RAM: not yet
-    if (flags & (0x0020 | 0x0100 | 0x0200 | 0x0800 | 0x1000 | 0x2000 | 0x4000)) return 0;
+    if (flags & (0x0020 | 0x0800 | 0x1000 | 0x2000 | 0x4000)) return 0;      // banked RAM, YM2151, Souper, banksets, halt RAM: not done
     rom = file + 128;
     romSize = fileSize - 128;
-    isSuper = (flags & 0x0002) || romSize > 0xC000;
+    if (file[57] & 1) tvLines = 313;
+    board = (flags & 0x0100) && romSize == 0x20000 ? ACTIVISION : (flags & 0x0200) && romSize == 0x10000 ? ABSOLUTE
+        : (flags & 0x0002) || romSize > 0xC000 ? SUPER : PLAIN;
     for (int i = 0; i < 8; i++) { cpu.readTbl[i] = (void *)rdCart; cpu.writeTbl[i] = (void *)wrCart; }
     cpu.readTbl[0] = (void *)rdLow;  cpu.writeTbl[0] = (void *)wrLow;
     cpu.readTbl[1] = (void *)rdRam;  cpu.writeTbl[1] = (void *)wrRam;
     cpu.memTbl[0] = ram - 0x1800;
     cpu.memTbl[1] = ram + 0x800 - 0x2000;
     for (int p = 2; p < 8; p++) place(p, 1, rom);             // harmless default for unused space
-    if (isSuper) {
+    if (board == ACTIVISION) {                                  // 8K halves, partly the wrong way round
+        place(2, 1, rom + 0x1A000); place(3, 1, rom + 0x18000); place(4, 1, rom + 0x1E000);
+        place(5, 2, rom);
+        memcpy(fastRom, rom + 0x1C000, 0x2000);
+        place(7, 1, fastRom);
+    } else if (board == ABSOLUTE) {
+        place(2, 2, rom);
+        memcpy(fastRom, rom + 0x8000, 0x8000);
+        place(4, 4, fastRom);
+    } else if (board == SUPER) {
         firstBank = (flags & 0x0008) ? 1 : 0;
         banks = romSize / 0x4000 - firstBank;
-        place(6, 2, rom + (firstBank + banks - 1) * 0x4000);
+        memcpy(fastRom, rom + (firstBank + banks - 1) * 0x4000, 0x4000);
+        place(6, 2, fastRom);
         place(4, 2, rom + firstBank * 0x4000);
         if (flags & 0x0008) place(2, 2, rom);
         else if ((flags & 0x0010) || (banks >= 8 && !(flags & 0x0004))) place(2, 2, rom + 6 * 0x4000);
     } else {
-        const u8 *at0 = rom + romSize - 0x10000;              // the cartridge ends at $FFFF
+        memcpy(fastRom + 0xC000 - romSize, rom, romSize);
+        const u8 *at0 = fastRom + 0xC000 - 0x10000;           // the cartridge ends at $FFFF
         for (int p = 2; p < 8; p++)
             if (p * 0x2000 >= 0x10000 - (int)romSize) cpu.memTbl[p] = (u8 *)at0;
     }
-    if (flags & 0x0004) {
+    if (flags & 0x0084) {
         cartSgram = 1;
         place(2, 2, sgram);
         cpu.writeTbl[2] = cpu.writeTbl[3] = (void *)wrSgram;
@@ -121,12 +164,12 @@ static int cartInit(const u8 *file, u32 fileSize)
 
 static void setRows(int squeeze)
 {
-    int last = -1;
-    for (int y = 0; y < 263; y++) {
-        int r = -1;
+    int last = -1, top = tvLines == 313 ? 25 : 0;               // European pictures are 50 lines taller
+    for (int i = 0; i < TVMAX; i++) {
+        int r = -1, y = i - top;
         if (squeeze) { if (y >= 17 && y < 233) r = (y - 17) * 160 / 216; }
         else if (y >= 45 && y < 205) r = y - 45;
-        rowOf[y] = (r >= 0 && r != last) ? r : -1;
+        rowOf[i] = (r >= 0 && r != last) ? r : -1;
         if (r >= 0) last = r;
     }
     memset(rowSig, 0xFF, sizeof rowSig);
@@ -142,7 +185,8 @@ static void controls(u32 keys)
     if (keys & KEY_START)  b &= ~0x01;                        // console Reset
     if (keys & KEY_SELECT) b &= ~0x02;                        // console Select
     if (keys & KEY_L)      b &= ~0x08;                        // console Pause
-    swcha = d; swchb = b;
+    swcha = d;
+    swchb = b;
     mregs[0x08] = (keys & KEY_B) ? 0x80 : 0;                  // two-button fire, active high
     mregs[0x09] = (keys & KEY_A) ? 0x80 : 0;
     mregs[0x0C] = (keys & (KEY_A | KEY_B)) ? 0 : 0x80;        // one-button fire, active low
@@ -157,6 +201,11 @@ static void onVBlank(void)
     for (int i = 0; i < 16; i++) ((u32 *)BG_PALETTE)[i] = ((u32 *)palTab[0])[i];
     REG_DMA0SAD = (u32)palTab[1];
     REG_DMA0DAD = (u32)BG_PALETTE;
+    REG_DMA2CNT = 0;
+    REG_BG2PA = rowWide[0];
+    REG_DMA2SAD = (u32)(rowWide + 1);
+    REG_DMA2DAD = 0x04000020;                                 // BG2PA: rows of 160 and of 240 pixels
+    REG_DMA2CNT = 1 | DMA_DST_FIXED | DMA16 | DMA_HBLANK | DMA_REPEAT | DMA_ENABLE;
     REG_DMA0CNT = 32 | DMA_DST_RELOAD | DMA16 | DMA_HBLANK | DMA_REPEAT | DMA_ENABLE;
     vbCount++;
 }
@@ -212,6 +261,18 @@ static u32 clock32(void)
 }
 #endif
 
+#ifdef SAMPLE
+// where the GBA's time goes: the interrupted address, looked at about every 997 cycles from frame 240 on
+static u16 samples[4098] EW;
+static void onSample(void)
+{
+    u32 a = *(volatile u32 *)0x03007F9C - 4;
+    if (a >> 24 == 3) samples[(a & 0x7FFF) >> 4]++;
+    else if (a >> 24 == 8 && (a & 0xFFFFFF) < 0x8000) samples[2050 + ((a & 0x7FFF) >> 4)]++;
+    else samples[a >> 24 == 6 ? 2048 : 2049]++;
+}
+#endif
+
 int main(void)
 {
     *(volatile u16 *)0x04000204 = 0x4317;                     // faster cartridge reads
@@ -229,7 +290,7 @@ int main(void)
     u32 size = *(const u32 *)(g + 8);
     if (!cartInit(file, size)) showError(RGB5(31, 31, 0));
 
-    for (int i = 0; i < 256; i++) gbaColor[i] = ntscColor[i];
+    for (int i = 0; i < 256; i++) gbaColor[i] = tvLines == 313 ? palColor[i] : ntscColor[i];
     mariaReset();
     memset(sgram, 0, sizeof sgram);
     m6502Init(&cpu);
@@ -237,6 +298,7 @@ int main(void)
     cpu.zeroPage = (u32)(ram + 0x800);
     memset((void *)0x06000000, 0, 240 * 160);
     for (int i = 0; i < 160; i++) memset(palTab[i], 0, 64);
+    for (int i = 0; i < 161; i++) rowWide[i] = 171;
     setRows(squeeze);
     controls(0);
 
@@ -261,7 +323,16 @@ int main(void)
     for (;; f++) {
 #ifdef TEST
         if (f == TEST) break;
-        if (f == 240) { vbFrom = vbCount; ptOn = 1; }
+#ifdef SAMPLE
+        if (f == 240) {
+            irqSet(IRQ_TIMER2, onSample);
+            irqEnable(IRQ_TIMER2);
+            *(volatile u16 *)0x0400010A = 0;
+            *(volatile u16 *)0x04000108 = 65536 - 997;
+            *(volatile u16 *)0x0400010A = 0xC0;
+        }
+#endif
+        if (f == 240) { vbFrom = vbCount; ptOn = 1; prof[0] = prof[1] = prof[2] = cacheHits = cacheMisses = 0; }
         int phase = f % 120;
         u32 keys = 0;
         if (f > 200 && f < 212) keys |= KEY_START;
@@ -288,13 +359,13 @@ int main(void)
         before = keys;
         controls(keys);
 #ifdef TEST
-        if (f == TEST - 1) draw = 1;                           // the picture that gets compared
+        if (f == TEST - 1) draw = testLast = 1;                           // the picture that gets compared
         u32 t0 = clock32();
 #endif
         frameStart = lineClock;
         soundMark();
         mariaFrame(draw);
-        soundFrame(263);
+        soundFrame(tvLines);
         if (pokeyOn) pokeyUpdate();
 #ifdef TEST
         if (f < 896) audAt[f] = audHash;
@@ -319,7 +390,7 @@ int main(void)
     const u8 *v = (const u8 *)0x06000000;
     for (int y = 0; y < 160; y++)
         for (int x = 0; x < 160; x++) {
-            u32 w = *(const u16 *)(v + y * 240 + (x & ~1));
+            u32 w = *(const u16 *)(v + y * 240 + (x & ~1) + (rowWide[y] == 256 ? 40 : 0));      // of 240 pixels, the middle
             s[0x100 + y * 160 + x] = (x & 1) ? w >> 8 : w;
         }
     for (int i = 0; i < 160 * 32; i++) s[0x6500 + i] = ((u8 *)pal8)[i];
@@ -330,7 +401,18 @@ int main(void)
     for (int i = 0; i < 24; i++) s[72 + i] = ((const u8 *)aud)[i];
     u32 pk[2] = { pokeyWrites, pokeyHeard };
     for (int i = 0; i < 8; i++) s[96 + i] = ((const u8 *)pk)[i];
+    for (int i = 0; i < 20; i++) {
+        u32 b = 0;
+        for (int j = 0; j < 8; j++) b |= (rowWide[i * 8 + j] == 256) << j;
+        s[120 + i] = b;
+    }
+    u32 ca[2] = { cacheHits, cacheMisses };
+    for (int i = 0; i < 8; i++) s[104 + i] = ((const u8 *)ca)[i];
     for (int i = 0; i < 896 * 2; i++) s[0x7900 + i] = ((const u8 *)audAt)[i];
+#ifdef SAMPLE
+    REG_IME = 0;
+    for (int i = 0; i < 4098 * 2; i++) s[0x100 + i] = ((const u8 *)samples)[i];
+#endif
     for (int i = 0; i < 4; i++) s[i] = h[i];
     for (;;) VBlankIntrWait();
 #endif

@@ -22,16 +22,9 @@ regRead:					@ r0 = register $00-$3F; uses r1, r2
 	ldr r1,=mregs
 	ldrb r0,[r1,r0]
 	bx lr
-mstatRead:					@ a game polling MSTAT twice from one place is waiting: end its line
+mstatRead:
 	ldr r1,=mstat
 	ldrb r0,[r1]
-	ldr r1,=lastPoll
-	eor r2,m6502pc,r0,lsl#24
-	ldr r1,[r1]
-	cmp r1,r2
-	ldr r1,=lastPoll
-	str r2,[r1]
-	andeq cycles,cycles,#CYC_MASK
 	bx lr
 marZpReadS:
 	str lr,[sp,#-4]!
@@ -57,12 +50,34 @@ regWrite:					@ r0 = value, r1 = register $00-$3F
 	cmp r1,#0x20				@ $20 is the background colour
 	beq 2f
 	tst r1,#3					@ $24, $28 ... $3C are not colours
-	bxeq lr
+	beq 3f
 2:
 	ldr r2,=palDirty
 	strb r1,[r2]
+cutHere:					@ what comes after this line shows the change: run only to its end
+	ldr r2,=runLines
+	ldr r2,[r2]
+	cmp r2,#1
+	bxeq lr
+	movs r2,cycles,asr#CYC_SHIFT
+	bxle lr
+	stmfd sp!,{r0,r3,r12,lr}
+	mov r0,r2
+	bl cutLine
+	sub cycles,cycles,r0,lsl#CYC_SHIFT
+	ldmfd sp!,{r0,r3,r12,lr}
 	bx lr
-1:	and cycles,cycles,#CYC_MASK
+1:
+waitLine:					@ wait for the end of the line
+	str lr,[sp,#-4]!
+	bl cutHere
+	ldr lr,[sp],#4
+	cmp cycles,#0
+	andge cycles,cycles,#CYC_MASK
+	bx lr
+3:	cmp r1,#0x3C				@ CTRL and the character base
+	cmpne r1,#0x34
+	beq cutHere
 	bx lr
 tiaSound:					@ $15-$1A are the sound registers
 	sub r1,r1,#0x15
@@ -90,11 +105,33 @@ spinCheck:
 	cmpeq r12,r1
 	ldreq r2,[r0,#8]
 	cmpeq r2,m6502nz
-	andeq cycles,cycles,#CYC_MASK
 	str m6502pc,[r0]
 	str r1,[r0,#4]
 	str m6502nz,[r0,#8]
-	bx lr
+	bxne lr
+	ldr r1,[r0,#16]				@ nothing changed in the registers: does the loop only read?
+	cmp r1,m6502pc				@ (the last loop that does not, and the last that does)
+	bxeq lr
+	ldr r1,[r0,#12]
+	cmp r1,m6502pc
+	beq 1f
+	stmfd sp!,{r0,r3,r12,lr}
+	mov r0,m6502pc
+	bl onlyReads
+	cmp r0,#0
+	ldmfd sp!,{r0,r3,r12,lr}
+	streq m6502pc,[r0,#16]
+	bxeq lr
+	str m6502pc,[r0,#12]
+1:
+	ldr r1,=spinIo				@ waiting for the timer: only to the end of the line
+	ldrb r2,[r1]
+	cmp r2,#0
+	andeq cycles,cycles,#CYC_MASK
+	bxeq lr
+	mov r2,#0
+	strb r2,[r1]
+	b waitLine
 
 @ INX/INY/DEX/DEY + BNE only counts: do all the turns that fit in this line at once
 delayLoop:
@@ -274,6 +311,15 @@ wrCart:						@ a write to ROM space: bank switching
 	mov r0,addy
 	bl cartWrite
 	ldmfd sp!,{r0,r1,r2,r3,r12,lr}
+	bx lr
+	.global copyRow
+copyRow:					@ r0 = to, r1 = from, 40 words
+	stmfd sp!,{r4-r9}
+	.rept 5
+	ldmia r1!,{r2-r9}
+	stmia r0!,{r2-r9}
+	.endr
+	ldmfd sp!,{r4-r9}
 	bx lr
 	.pool
 	.end
